@@ -44,7 +44,7 @@ function normalizeSpaces(s) {
 function rowText(row) {
   return normalizeSpaces(row.cells.map((c) => c.text).join(" "));
 }
-/*function isPlaceholder(x) {
+function isPlaceholder(x) {
   return (
     x === "..." ||
     x === "...." ||
@@ -53,7 +53,7 @@ function rowText(row) {
     x === "------" ||
     x === "--/---"
   );
-}*/
+}
 function extractCoordFromText(t) {
   const m = String(t).match(
     /([NS]\d{1,2}\s+\d{1,2}(?:\.\d+)?\s+[EW]\d{2,3}\s+\d{1,2}(?:\.\d+)?)/
@@ -316,26 +316,30 @@ const LOCKED_KEYS = [
   "__raw",
 ];
 
-/*function emptyLockedRow() {
+function emptyLockedRow() {
   const o = {};
   for (const k of LOCKED_KEYS) o[k] = "";
   return o;
-}*/
-/*function orderedObject(rec) {
+}
+function orderedObject(rec) {
   const o = {};
   for (const k of LOCKED_KEYS) o[k] = rec[k] ?? "";
   return o;
-}*/
+}
+
+function isLikelyOAT(v) {
+  const s = String(v ?? "").trim();
+  // Typical OAT values like -54, -51, -5, 0, 12
+  return /^-?\d{1,3}$/.test(s);
+}
+
+function isBlank(v) {
+  const s = String(v ?? "").trim();
+  return s === "" || s === "-" || s === "...." || s === "...";
+}
 
 // ---------------------- Parse: ONE row per waypoint (continuation absorbed) ----------------------
 function parseWaypointsOneRowPerIdent(slicedRows) {
-  /*
-   * CHARACTER POSITION-BASED WAYPOINT PARSER
-   *
-   * For fixed-width formatted data where fields are at specific column positions.
-   * Configure the FIELD_POSITIONS object below to match your data format.
-   */
-
   const headerIdx = findExactTwoLineHeader(slicedRows);
   if (headerIdx === -1) {
     return {
@@ -344,118 +348,288 @@ function parseWaypointsOneRowPerIdent(slicedRows) {
     };
   }
 
-  // ============================================================================
-  // DETECT COLUMN POSITIONS FROM HEADER
-  // ============================================================================
-  // Dynamically determine positions from the header lines
-
-  let FIELD_POSITIONS = null;
-
-  // Find header and extract column positions
-  const headerLine1 = rowText(slicedRows[headerIdx]);
-  const headerLine2 = rowText(slicedRows[headerIdx + 1]);
-
-  FIELD_POSITIONS = detectColumnPositions(headerLine1, headerLine2);
-
-  // ============================================================================
-
   let currentCoord = "";
-  const acc = new Map();
-  const rawByIdent = new Map();
+  let currentIdent = "";
 
-  const isPlaceholder = (val) => {
-    if (!val) return true;
-    const s = String(val).trim();
-    if (s === "") return true;
-    if (/^-{1,}$/.test(s)) return true;
-    if (/^\.{2,}$/.test(s)) return true;
-    if (s === "N/A" || s === "NA") return true;
-    if (/^_{2,}$/.test(s)) return true;
-    return false;
+  const acc = new Map(); // ident -> record
+  const rawByIdent = new Map(); // ident -> raw lines
+
+  const setAcc = (ident, patch) => {
+    const cur = acc.get(ident) || emptyLockedRow();
+    acc.set(ident, { ...cur, ...patch });
   };
 
-  function extractField(line, start, end) {
-    const value = line.substring(start, end).trim();
-    return isPlaceholder(value) ? "" : value;
-  }
+  // ---- helpers ----
+  const isFreqToken = (s) => /^\d{1,3}\.\d{2}$/.test(s || "");
+  const isIntToken = (s) => /^-?\d+$/.test(s || "");
+  const isWindToken = (s) => /^-?\d{1,3}\/-?\d{1,3}$/.test(s || "");
+  const cleanTok = (s) => String(s || "").replace(/[|,;]+$/g, "");
 
-  function parseWaypointLine(line, isRow2 = false) {
-    // Remove coordinate prefix if present (e.g., "N61 00.0 W149 20.0+")
-    let data = line;
-    const coordMatch = line.match(
-      /^[NS]\d{2}\s+\d{2}\.\d\s+[EW]\d{3}\s+\d{2}\.\d\s*\+?/i
+  const isLikelyOAT = (v) => /^-?\d{1,3}$/.test(String(v ?? "").trim());
+  const isLikelyGS = (v) => /^\d{2,3}$/.test(String(v ?? "").trim());
+  const isLikelyTTME = (v) => /^\d{1,2}\.\d{2}$/.test(String(v ?? "").trim());
+
+  const isBlankish = (v) => {
+    const s = String(v ?? "").trim();
+    return s === "" || s === "-" || s === "...." || s === "...";
+  };
+
+  const isPhaseToken = (s) =>
+    /^(CLB|DES|CRZ|DSC)$/i.test(String(s || "").trim());
+
+  // Fallback coord extractor (covers "N61 00.0 W149 20.0" lines)
+  const extractCoordFallback = (t) => {
+    const m = String(t || "").match(
+      /\b([NS])\s*(\d{1,2})\s+(\d{2}\.\d)\s+([WE])\s*(\d{1,3})\s+(\d{2}\.\d)\b/i
     );
-    if (coordMatch) {
-      data = line.substring(coordMatch[0].length);
-    }
+    if (!m) return "";
+    const ns = m[1].toUpperCase();
+    const latDeg = m[2].padStart(2, "0");
+    const latMin = m[3];
+    const ew = m[4].toUpperCase();
+    const lonDeg = m[5].padStart(3, "0");
+    const lonMin = m[6];
+    return `${ns}${latDeg} ${latMin} ${ew}${lonDeg} ${lonMin}`;
+  };
 
-    const result = {};
+  const isIdentToken = (s) => {
+    if (!s) return false;
+    if (isIntToken(s)) return false;
+    if (/^__PAGE_BREAK__$/i.test(s)) return false;
 
-    if (!FIELD_POSITIONS) {
-      return null;
-    }
+    const t = cleanTok(s);
 
-    // Determine which fields to extract based on row type
-    const fieldsToExtract = isRow2
-      ? [
-          "FRQ",
-          "DTGO",
-          "MH",
-          "W_S",
-          "OAT",
-          "G_S",
-          "T_TME",
-          "REV",
-          "REM",
-          "ABO",
-          "AFOB",
-          "DSTN",
-        ]
-      : [
-          "IDENT",
-          "DIST",
-          "MC",
-          "FL",
-          "WIND",
-          "CMP",
-          "TAS",
-          "MAC",
-          "TIME",
-          "ETA",
-          "ATA",
-          "TBO",
-          "FRMG",
-          "EFB",
-        ];
+    // ✅ never allow PAGE as waypoint
+    if (/^PAGE$/i.test(t)) return false;
 
-    // Extract each field using configured positions
-    for (const fieldName of fieldsToExtract) {
-      if (FIELD_POSITIONS[fieldName]) {
-        const [start, end] = FIELD_POSITIONS[fieldName];
-        result[fieldName] = extractField(data, start, end);
-      }
-    }
+    // ✅ disallow leading '-' (prevents "-KZMP")
+    if (/^-/.test(t)) return false;
 
-    return result;
+    // 2..8 chars typical fixes/airports; allow hyphen INSIDE but not first char
+    return /^[A-Z0-9][A-Z0-9-]{1,7}$/i.test(t);
+  };
+
+  // ✅ main-line detection supports BOTH:
+  // A) IDENT DIST MC FL WIND CMP...
+  // B) IDENT DIST MC PHASE WIND CMP...   (your YESKA/TOC case)
+  function classifyMainLine(toks) {
+    if (!toks || toks.length < 6) return false;
+
+    const ident = toks[0] || "";
+    const dist = toks[1] || "";
+    const mc = toks[2] || "";
+    const flOrPhase = toks[3] || "";
+    const wind = toks[4] || "";
+    const cmp = toks[5] || "";
+
+    if (!isIdentToken(ident)) return false;
+    if (!/^\d+(\.\d+)?$/.test(dist)) return false; // 0022 ok
+    if (!/^\d{2,3}$/.test(mc)) return false; // 104 ok
+
+    // wind must be wind-like (this prevents "- FL - 330" from ever matching)
+    if (!isWindToken(wind)) return false;
+
+    // FL can be numeric OR phase token
+    const flOk = /^\d{2,3}$/.test(flOrPhase) || isPhaseToken(flOrPhase);
+    if (!flOk) return false;
+
+    // CMP must exist and not be placeholder
+    if (!cmp || cmp === "-") return false;
+
+    return true;
   }
 
-  // Process rows after header
-  let pendingRow1 = null;
-  let pendingRawLines = [];
+  function mapLineToFields(t) {
+    const toks = t.split(/\s+/).filter(Boolean);
+    if (!toks.length) return { type: "other", ident: "", fields: {} };
 
+    // FIR label line
+    if (/^FIR\b/i.test(t) || /FIR->/i.test(t)) {
+      const fir = extractFirIdent(t);
+      return { type: "fir", ident: fir || "", fields: { IDENT: fir || "" } };
+    }
+
+    // Frequency line (starts with 116.20)
+    if (isFreqToken(toks[0])) {
+      const FRQ = toks[0] || "";
+      const DTGO = toks[1] || "";
+      const MH = toks[2] || "";
+
+      // Normal layout: FRQ DTGO MH W/S OAT G/S T/TME <tail...>
+      // Shifted:       FRQ DTGO MH OAT G/S T/TME <tail...>
+      let W_S = toks[3] || "";
+      let OAT = toks[4] || "";
+      let G_S = toks[5] || "";
+      let T_TME = toks[6] || "";
+      let tailStart = 7;
+
+      // Shift detection (e.g., "116.20 0538 117 -46 534 03.41 ...")
+      if (
+        !isLikelyTTME(T_TME) &&
+        isLikelyOAT(W_S) &&
+        isLikelyGS(OAT) &&
+        isLikelyTTME(G_S)
+      ) {
+        T_TME = G_S;
+        G_S = OAT;
+        OAT = W_S;
+        W_S = "-";
+        tailStart = 6;
+      }
+
+      const tail = toks.slice(tailStart);
+      const dstn = tail.length ? tail[tail.length - 1] : "";
+      let afob = tail[3] || "";
+      if (afob && dstn && afob === dstn) afob = "";
+
+      return {
+        type: "freq",
+        ident: "",
+        fields: {
+          FRQ,
+          DTGO,
+          MH,
+          W_S,
+          OAT,
+          G_S,
+          T_TME,
+          REV: tail[0] || "",
+          REM: tail[1] || "",
+          ABO: tail[2] || "",
+          AFOB: afob,
+          DSTN: dstn,
+        },
+      };
+    }
+
+    // Continuation line (DTGO...) or ("-" then DTGO...)
+    if (
+      (isIntToken(toks[0]) && toks.length >= 5) ||
+      (toks[0] === "-" && isIntToken(toks[1]) && toks.length >= 6)
+    ) {
+      const o = toks[0] === "-" ? 1 : 0;
+
+      const dtgo = toks[o + 0] || "";
+      const mh = toks[o + 1] || "";
+
+      let ws = toks[o + 2] || "";
+      let oat = toks[o + 3] || "";
+      let gs = toks[o + 4] || "";
+      let ttme = toks[o + 5] || "";
+
+      // ✅ FIX: W/S text (DSC/CLB/etc), G/S missing, so TTME lands in "gs" slot
+      if (
+        !isBlankish(ws) &&
+        !isLikelyOAT(ws) &&
+        isLikelyOAT(oat) &&
+        isLikelyTTME(gs) &&
+        (isBlankish(ttme) || ttme === "..." || ttme === "....")
+      ) {
+        ttme = gs;
+        gs = "-";
+      }
+
+      // ✅ FIX: missing W/S shifts OAT→W_S, GS→OAT, TTME→GS
+      if (isLikelyOAT(ws) && isLikelyGS(oat) && isLikelyTTME(gs)) {
+        ttme = gs;
+        gs = oat;
+        oat = ws;
+        ws = "-";
+      }
+
+      const tail = toks.slice(o + 6);
+      const dstn = tail.length ? tail[tail.length - 1] : "";
+      let afob = tail[3] || "";
+      if (afob && dstn && afob === dstn) afob = "";
+
+      return {
+        type: "cont",
+        ident: "",
+        fields: {
+          DTGO: dtgo,
+          MH: mh,
+          W_S: ws,
+          OAT: oat,
+          G_S: gs,
+          T_TME: ttme,
+          REV: tail[0] || "",
+          REM: tail[1] || "",
+          ABO: tail[2] || "",
+          AFOB: afob,
+          DSTN: dstn,
+        },
+      };
+    }
+
+    // Main line (starts with IDENT)
+    if (classifyMainLine(toks)) {
+      const ident = cleanTok(toks[0] || "");
+      const dist = toks[1] || "";
+      const mc = toks[2] || "";
+      const fl = toks[3] || ""; // may be numeric OR phase (CLB/DES/CRZ/DSC)
+      const wind = toks[4] || "";
+      const cmp = toks[5] || "";
+      const tail = toks.slice(6);
+
+      // Tail layout: TAS MAC TIME ETA ATA TBO FRMG EFB
+      const TAS = tail[0] || "";
+      const MAC = tail[1] || "";
+      const TIME = tail[2] || "";
+
+      const ETA = tail[3] || "";
+      const ATA = tail[4] || "";
+      const TBO = tail[5] || "";
+      const FRMG = tail[6] || "";
+      const EFB = tail[7] || "";
+
+      return {
+        type: "main",
+        ident,
+        fields: {
+          IDENT: ident,
+          DIST: dist,
+          MC: mc,
+          FL: fl,
+          WIND: wind,
+          CMP: cmp,
+          TAS,
+          MAC,
+          TIME,
+          ETA,
+          ATA,
+          TBO,
+          FRMG,
+          EFB,
+        },
+      };
+    }
+
+    return { type: "other", ident: "", fields: {} };
+  }
+
+  // ---- Iterate after header ----
   for (let i = headerIdx + 2; i < slicedRows.length; i++) {
     const row = slicedRows[i];
     const t = rowText(row);
     if (!t || t === "__PAGE_BREAK__") continue;
 
-    // Skip page headers
+    // ✅ Skip PDF page headers
     if (/^\s*PAGE\s+\d+\s+OF\s+\d+\b/i.test(t)) continue;
-    if (/^\s*KALITTA\s+BRIEF\b/i.test(t)) continue;
-    if (/^\s*[A-Z0-9]{1,8}\s+FIELD\b/i.test(t)) continue;
-    if (/^FIR\s+FIR->\s*[A-Z]+/i.test(t)) continue;
 
-    // Coordinate capture
-    const coord = extractCoordFromText(t);
+    // ✅ Skip junk line like "- FL - 330"
+    if (/^\s*-\s*FL\s*-\s*\d+\b/i.test(t)) continue;
+
+    // ✅ Skip placeholder rows like "-KZMP  -  -  -  - ..."
+    if (/^\s*-[A-Z0-9]{3,7}\b(?:\s+-\b)+/i.test(t)) continue;
+
+    // ✅ Skip UI artifact lines if they ever appear
+    if (/➕\s*Enter|✏️\s*Edit/i.test(t)) continue;
+
+    // ✅ Do not parse "xxx FIELD" lines
+    if (/^\s*[A-Z0-9]{1,8}\s+FIELD\b/i.test(t)) continue;
+
+    // Coordinate capture (primary + fallback)
+    const coord = extractCoordFromText(t) || extractCoordFallback(t);
     if (coord) {
       currentCoord = coord;
       if (isPureCoordRow(t)) continue;
@@ -463,436 +637,61 @@ function parseWaypointsOneRowPerIdent(slicedRows) {
 
     if (isFormattingOnlyRow(t)) continue;
 
-    // Determine if this is Row 1 or Row 2
-    // Row 1 starts with IDENT (typically letters), Row 2 starts with FRQ or number
-    const startsWithIdent = /^[A-Z-]/i.test(t.trim());
-    const startsWithNumber = /^\d/.test(t.trim());
+    const parsed = mapLineToFields(t);
 
-    if (startsWithIdent && !pendingRow1) {
-      // This is Row 1 - parse it
-      const row1Data = parseWaypointLine(t, false);
-      if (row1Data && row1Data.IDENT) {
-        pendingRow1 = row1Data;
-        pendingRawLines = [t];
+    let ident = "";
+
+    if (parsed.type === "main" || parsed.type === "fir") {
+      ident = parsed.ident || parsed.fields.IDENT || "";
+      if (!ident && parsed.type === "fir") {
+        const fir = extractFirIdent(t);
+        if (fir) ident = fir;
       }
-    } else if (pendingRow1 && (startsWithNumber || !startsWithIdent)) {
-      // This is Row 2 - pair with pending Row 1
-      const row2Data = parseWaypointLine(t, true);
-      pendingRawLines.push(t);
-
-      // Merge row1 and row2 data
-      const waypoint = {
-        ...emptyLockedRow(),
-        coord: currentCoord || "",
-        ...pendingRow1,
-        ...row2Data,
-        __raw: pendingRawLines.join(" | "),
-      };
-
-      const ident = waypoint.IDENT;
-      acc.set(ident, orderedObject(waypoint));
-      rawByIdent.set(ident, pendingRawLines);
-
-      // Clear pending
-      pendingRow1 = null;
-      pendingRawLines = [];
+      if (ident) currentIdent = ident;
+    } else if (parsed.type === "freq" || parsed.type === "cont") {
+      ident = currentIdent || "";
+    } else {
+      continue;
     }
+
+    if (!ident) continue;
+
+    if (!acc.has(ident)) {
+      const base = emptyLockedRow();
+      base.coord = currentCoord || "";
+      base.IDENT = ident;
+      acc.set(ident, base);
+      rawByIdent.set(ident, []);
+    }
+
+    const cur = acc.get(ident);
+    if (!cur.coord && currentCoord) setAcc(ident, { coord: currentCoord });
+
+    // Fill rule: fill empty; replace placeholders with real values
+    const patch = {};
+    const fields = parsed.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      if (k === "IDENT") continue;
+      if (v === undefined) continue;
+
+      if (cur[k] === "" || cur[k] == null) patch[k] = v;
+      else if (isPlaceholder(cur[k]) && v && !isPlaceholder(v)) patch[k] = v;
+      else if (isBlankish(cur[k]) && v && !isBlankish(v)) patch[k] = v;
+    }
+
+    setAcc(ident, patch);
+    rawByIdent.get(ident).push(t);
   }
 
-  // Commit any remaining pending waypoint (row 1 without row 2)
-  if (pendingRow1) {
-    const waypoint = {
-      ...emptyLockedRow(),
-      coord: currentCoord || "",
-      ...pendingRow1,
-      __raw: pendingRawLines.join(" | "),
-    };
-
-    const ident = waypoint.IDENT;
-    acc.set(ident, orderedObject(waypoint));
-    rawByIdent.set(ident, pendingRawLines);
+  const waypoints = [];
+  for (const [ident, rec] of acc.entries()) {
+    rec.__raw = (rawByIdent.get(ident) || []).join(" | ");
+    waypoints.push(orderedObject(rec));
   }
 
-  const waypoints = Array.from(acc.values());
   return { ok: true, waypoints };
 }
 
-// ============================================================================
-// AUTO-DETECT FIELD POSITIONS (Helper function)
-// ============================================================================
-
-function detectColumnPositions(headerLine1, headerLine2) {
-  /*
-   * Detects column positions from the two-line header.
-   * Returns an object mapping field names to [start, end] positions.
-   */
-
-  const positions = {};
-
-  // Define field names in order they appear
-  const row1Fields = [
-    "IDENT",
-    "DIST",
-    "MC",
-    "FL",
-    "WIND",
-    "CMP",
-    "TAS/MAC",
-    "TIME",
-    "ETA",
-    "ATA",
-    "TBO",
-    "FRMG",
-    "EFB",
-  ];
-  const row2Fields = [
-    "FRQ",
-    "DTGO",
-    "MH",
-    "W/S",
-    "OAT",
-    "G/S",
-    "T/TME",
-    "REV",
-    "REM",
-    "ABO",
-    "AFOB",
-    "DSTN",
-  ];
-
-  // Helper to find field positions in a header line
-  function findFieldPositions(headerLine, fieldNames) {
-    const fieldPositions = [];
-
-    for (const fieldName of fieldNames) {
-      const idx = headerLine.indexOf(fieldName);
-      if (idx !== -1) {
-        fieldPositions.push({
-          name: fieldName,
-          start: idx,
-          end: idx + fieldName.length,
-        });
-      }
-    }
-
-    // Calculate actual end positions (start of next field or end of line)
-    for (let i = 0; i < fieldPositions.length; i++) {
-      const current = fieldPositions[i];
-      const next = fieldPositions[i + 1];
-
-      if (next) {
-        current.end = next.start;
-      } else {
-        current.end = headerLine.length;
-      }
-    }
-
-    return fieldPositions;
-  }
-
-  // Detect positions for row 1 fields
-  const row1Positions = findFieldPositions(headerLine1, row1Fields);
-  row1Positions.forEach((field) => {
-    const fieldKey = field.name.replace("/", "_"); // TAS/MAC -> TAS_MAC
-    if (fieldKey === "TAS_MAC") {
-      // Split TAS/MAC into two fields with same position
-      positions["TAS"] = [field.start, field.end];
-      positions["MAC"] = [field.start, field.end];
-    } else {
-      positions[fieldKey] = [field.start, field.end];
-    }
-  });
-
-  // Detect positions for row 2 fields
-  const row2Positions = findFieldPositions(headerLine2, row2Fields);
-  row2Positions.forEach((field) => {
-    const fieldKey = field.name.replace("/", "_"); // W/S -> W_S, G/S -> G_S, T/TME -> T_TME
-    positions[fieldKey] = [field.start, field.end];
-  });
-
-  return positions;
-}
-
-function autoDetectFieldPositions(headerLine1, headerLine2) {
-  /*
-   * Pass in your two header lines to auto-detect column positions.
-   *
-   * Example usage:
-   * const positions = autoDetectFieldPositions(
-   *   "IDENT DIST MC FL WIND CMP TAS/MAC TIME ETA ATA TBO FRMG EFB",
-   *   "FRQ DTGO MH W/S OAT G/S T/TME REV REM ABO AFOB DSTN"
-   * );
-   */
-
-  const positions = {};
-
-  // Parse first header line
-  const fields1 = [
-    "IDENT",
-    "DIST",
-    "MC",
-    "FL",
-    "WIND",
-    "CMP",
-    "TAS",
-    "MAC",
-    "TIME",
-    "ETA",
-    "ATA",
-    "TBO",
-    "FRMG",
-    "EFB",
-  ];
-  let currentPos = 0;
-
-  for (const field of fields1) {
-    const idx = headerLine1.indexOf(field, currentPos);
-    if (idx !== -1) {
-      const start = idx;
-      // Find end by looking for next field or end of line
-      const nextFieldIdx = fields1.indexOf(field) + 1;
-      let end;
-      if (nextFieldIdx < fields1.length) {
-        const nextField = fields1[nextFieldIdx];
-        const nextIdx = headerLine1.indexOf(nextField, idx + field.length);
-        end = nextIdx !== -1 ? nextIdx : idx + 8; // default width
-      } else {
-        end = headerLine1.length;
-      }
-
-      positions[field] = [start, end];
-      currentPos = idx + field.length;
-    }
-  }
-
-  // Parse second header line
-  const fields2 = [
-    "FRQ",
-    "DTGO",
-    "MH",
-    "W_S",
-    "OAT",
-    "G_S",
-    "T_TME",
-    "REV",
-    "REM",
-    "ABO",
-    "AFOB",
-    "DSTN",
-  ];
-  currentPos = 0;
-
-  for (const field of fields2) {
-    const searchField = field.replace("_", "/"); // W_S -> W/S
-    const idx = headerLine2.indexOf(searchField, currentPos);
-    if (idx !== -1) {
-      const start = idx;
-      const nextFieldIdx = fields2.indexOf(field) + 1;
-      let end;
-      if (nextFieldIdx < fields2.length) {
-        const nextField = fields2[nextFieldIdx].replace("_", "/");
-        const nextIdx = headerLine2.indexOf(
-          nextField,
-          idx + searchField.length
-        );
-        end = nextIdx !== -1 ? nextIdx : idx + 8;
-      } else {
-        end = headerLine2.length;
-      }
-
-      positions[field] = [start, end];
-      currentPos = idx + searchField.length;
-    }
-  }
-
-  return positions;
-}
-
-/*function emptyLockedRow() {
-  return {
-    coord: "",
-    IDENT: "",
-    DIST: "",
-    MC: "",
-    FL: "",
-    WIND: "",
-    CMP: "",
-    TAS: "",
-    MAC: "",
-    TIME: "",
-    ETA: "",
-    ATA: "",
-    TBO: "",
-    FRMG: "",
-    EFB: "",
-    FRQ: "",
-    DTGO: "",
-    MH: "",
-    W_S: "",
-    OAT: "",
-    G_S: "",
-    T_TME: "",
-    REV: "",
-    REM: "",
-    ABO: "",
-    AFOB: "",
-    DSTN: "",
-    __raw: "",
-  };
-}*/
-
-function orderedObject(obj) {
-  const order = [
-    "coord",
-    "IDENT",
-    "DIST",
-    "MC",
-    "FL",
-    "WIND",
-    "CMP",
-    "TAS",
-    "MAC",
-    "TIME",
-    "ETA",
-    "ATA",
-    "TBO",
-    "FRMG",
-    "EFB",
-    "FRQ",
-    "DTGO",
-    "MH",
-    "W_S",
-    "OAT",
-    "G_S",
-    "T_TME",
-    "REV",
-    "REM",
-    "ABO",
-    "AFOB",
-    "DSTN",
-    "__raw",
-  ];
-
-  const result = {};
-  for (const key of order) {
-    if (key in obj) {
-      result[key] = obj[key];
-    }
-  }
-  return result;
-}
-
-// ============================================================================
-// USAGE NOTES
-// ============================================================================
-/*
- * TO CONFIGURE THIS PARSER:
- *
- * 1. Get your header lines from the file
- * 2. Run: autoDetectFieldPositions(headerLine1, headerLine2)
- * 3. Copy the output positions into FIELD_POSITIONS above
- * 4. Adjust positions as needed based on your actual data
- *
- * OR manually measure positions by examining your data:
- *
- * Example data line:
- * "YESKA0022104CLB12/054M065277 CLB007-12.350083151.88.32524105SEVCLB21200.07..."
- *  01234567890123456789012345678901234567890123456789012345678901234567890
- *  0         1         2         3         4         5         6         7
- *
- * Count character positions to find where each field starts and ends.
- */
-
-// ---- Helper functions (you'll need these) ----
-
-function emptyLockedRow() {
-  return {
-    coord: "",
-    IDENT: "",
-    DIST: "",
-    MC: "",
-    FL: "",
-    WIND: "",
-    CMP: "",
-    TAS: "",
-    MAC: "",
-    TIME: "",
-    ETA: "",
-    ATA: "",
-    TBO: "",
-    FRMG: "",
-    EFB: "",
-    FRQ: "",
-    DTGO: "",
-    MH: "",
-    W_S: "",
-    OAT: "",
-    G_S: "",
-    T_TME: "",
-    REV: "",
-    REM: "",
-    ABO: "",
-    AFOB: "",
-    DSTN: "",
-    __raw: "",
-  };
-}
-
-/*function orderedObject(obj) {
-  const order = [
-    "coord",
-    "IDENT",
-    "DIST",
-    "MC",
-    "FL",
-    "WIND",
-    "CMP",
-    "TAS",
-    "MAC",
-    "TIME",
-    "ETA",
-    "ATA",
-    "TBO",
-    "FRMG",
-    "EFB",
-    "FRQ",
-    "DTGO",
-    "MH",
-    "W_S",
-    "OAT",
-    "G_S",
-    "T_TME",
-    "REV",
-    "REM",
-    "ABO",
-    "AFOB",
-    "DSTN",
-    "__raw",
-  ];
-
-  const result = {};
-  for (const key of order) {
-    if (key in obj) {
-      result[key] = obj[key];
-    }
-  }
-  return result;
-}*/
-
-function isPlaceholder(val) {
-  if (!val) return false;
-  const s = String(val).trim();
-  return (
-    s === "-" ||
-    s === "--" ||
-    s === "---" ||
-    s === "----" ||
-    s === "..." ||
-    s === "...." ||
-    /^\.{3,}$/.test(s) ||
-    /^-{3,}$/.test(s)
-  );
-}
 // ---------------------- ICAO (FPL) parse (Item 13/16 + EET/FIR) ----------------------
 function parseIcaoFplFromText(text) {
   const t = String(text || "");
@@ -964,6 +763,7 @@ function parseIcaoFplFromText(text) {
     },
   };
 }
+
 // Returns tenths (e.g., 12.3 -> 123) or null
 function parseEstLandingFuelTenthsFromRows(rows) {
   const rx = /\bEST\.?\s+LANDING\s+FUEL\b[^0-9]*([0-9]+(?:\.[0-9])?)/i;
@@ -1054,10 +854,10 @@ function computeDerivedLocked(rows, fpl, actualTO, estLandingFuelTenths) {
     const updatedMin = timeToMinutesFlexible(updatedETAHHMM);
 
     const etaDiffMin =
-      plannedMin != null && updatedMin != null ? updatedMin - plannedMin : null;
+      plannedMin != null && updatedMin != null ? plannedMin - updatedMin : null;
 
     const etaDiffDisplay =
-      etaDiffMin == null ? "+" : `${etaDiffMin > 0 ? "-" : ""}${etaDiffMin}`;
+      etaDiffMin == null ? "-" : `${etaDiffMin > 0 ? "+" : ""}${etaDiffMin}`;
 
     // ---------------- FUEL ----------------
     // FRMG digits -> tenths (do NOT divide by 10 here; tenthsToUi handles display)
@@ -1186,97 +986,100 @@ const initialState = {
   status: "Upload Flight Release PDF.",
 };
 
-function isTOReady(actualTO) {
-  return !!(actualTO?.time && actualTO?.fuel);
-}
-
 function navlogReducer(state, action) {
   switch (action.type) {
-    case "SET_STATUS":
-      return { ...state, status: action.payload };
-
-    // ✅ Draft typing only (NO recompute, NO cursor changes)
-    case "SET_TO_DRAFT":
-      return { ...state, actualTO: action.payload };
+    case "SET_STATUS": {
+      return { ...state, status: String(action.payload ?? "") };
+    }
 
     case "SET_PARSED": {
-      const { waypoints, fpl } = action.payload;
+      const { waypoints, fpl } = action.payload || {};
+      const nextWaypoints = Array.isArray(waypoints)
+        ? waypoints.map((wp) => ({ ...wp }))
+        : [];
+      const nextFpl = fpl ? { ...fpl } : state.fpl;
 
-      const normalized = (waypoints || []).map((w, i) => ({
-        id: i,
-        ...w,
-        _actualTime: w._actualTime || "",
-        _actualFuel: w._actualFuel || "",
-      }));
+      // Recompute if we already have TO set (or keep empty)
+      const nextComputed =
+        state.actualTO?.time && state.actualTO?.fuel
+          ? computeDerivedLocked(nextWaypoints, nextFpl, state.actualTO)
+          : nextWaypoints.map((r) => ({
+              ...r,
+              _derived: r._derived ? { ...r._derived } : undefined,
+            }));
 
-      const next = {
+      return {
         ...state,
-        fpl,
-        waypoints: normalized,
+        waypoints: nextWaypoints,
+        computed: nextComputed,
+        fpl: nextFpl,
+        status: "Parsed OK",
+        currentWaypoint: nextWaypoints.length ? 0 : null,
         modalData: null,
-        currentWaypoint: null,
-        status: `Parsed ${normalized.length} waypoints (one row each). Enter Takeoff data.`,
-      };
-
-      // ✅ Only compute if TO is already set (prevents flicker / weird zeros)
-      return {
-        ...next,
-        computed: isTOReady(next.actualTO)
-          ? computeDerivedLocked(normalized, fpl, next.actualTO)
-          : normalized,
       };
     }
 
-    // ✅ Commit TO (RECOMPUTE once + set cursor)
+    // NOTE: you are currently using SET_TO both for typing and for "Set Takeoff"
+    // This keeps it working: every change recomputes computed with fresh references.
     case "SET_TO": {
-      const next = { ...state, actualTO: action.payload };
+      const nextActualTO = {
+        ...(state.actualTO || { time: "", fuel: "" }),
+        ...(action.payload || {}),
+      };
 
-      const computed = computeDerivedLocked(
-        next.waypoints,
-        next.fpl,
-        next.actualTO
-      );
-
-      const firstIdx = next.waypoints.findIndex(
-        (w) => !w._actualTime || !w._actualFuel
-      );
+      const nextComputed = state.waypoints?.length
+        ? computeDerivedLocked(state.waypoints, state.fpl, nextActualTO)
+        : [];
 
       return {
-        ...next,
-        computed,
-        currentWaypoint: firstIdx === -1 ? null : firstIdx,
+        ...state,
+        actualTO: nextActualTO,
+        computed: nextComputed,
       };
     }
 
-    case "OPEN_MODAL":
-      return { ...state, modalData: action.payload };
+    case "OPEN_MODAL": {
+      // payload: { index, time, fuel }
+      const p = action.payload || null;
+      if (!p) return { ...state, modalData: null };
+      return { ...state, modalData: { ...p } };
+    }
 
-    case "CLOSE_MODAL":
+    case "CLOSE_MODAL": {
       return { ...state, modalData: null };
+    }
 
     case "SET_ACTUAL_WP": {
-      const { index, time, fuel } = action.payload;
+      const { index, time, fuel } = action.payload || {};
+      if (index == null) return state;
 
-      const waypoints = state.waypoints.map((w, i) =>
-        i === index ? { ...w, _actualTime: time, _actualFuel: fuel } : w
+      // ✅ Immutable waypoint update (NO in-place mutation)
+      const nextWaypoints = state.waypoints.map((wp, i) =>
+        i === index
+          ? {
+              ...wp,
+              _actualTime: String(time || ""),
+              _actualFuel: String(fuel || ""),
+            }
+          : wp
       );
 
-      // ✅ If TO not set yet, just store edits (no compute)
-      const computed = isTOReady(state.actualTO)
-        ? computeDerivedLocked(waypoints, state.fpl, state.actualTO)
-        : waypoints;
-
-      // ✅ Advance to next incomplete waypoint
-      const nextIdx = waypoints.findIndex(
-        (w, i) => i > index && (!w._actualTime || !w._actualFuel)
+      // ✅ Recompute derived with new references
+      const nextComputed = computeDerivedLocked(
+        nextWaypoints,
+        state.fpl,
+        state.actualTO
       );
 
       return {
         ...state,
-        waypoints,
-        computed,
+        waypoints: nextWaypoints,
+        computed: nextComputed,
         modalData: null,
-        currentWaypoint: nextIdx === -1 ? null : nextIdx,
+        currentWaypoint:
+          state.currentWaypoint == null
+            ? index + 1
+            : Math.max(state.currentWaypoint, index + 1),
       };
     }
 
@@ -1287,6 +1090,19 @@ function navlogReducer(state, action) {
 
 // ---------------------- Component ----------------------
 export default function NavlogTracker() {
+  const displayTasMac = (wp) => {
+    const tas = String(wp?.TAS ?? "").trim();
+    const mac = String(wp?.MAC ?? "").trim();
+
+    // preferred: split fields
+    const combo = [tas, mac].filter(Boolean).join(" ");
+    if (combo) return combo;
+
+    // fallback: older parser field
+    const legacy = String(wp?.TAS_MAC ?? "").trim();
+    return legacy || "-";
+  };
+
   const fileRef = useRef(null);
 
   // ✅ useReducer inline
@@ -1510,13 +1326,21 @@ export default function NavlogTracker() {
                 Actual TO Time (HHMM or HH.MM):
               </label>
               <input
+                type="text"
+                placeholder="1842 or 18.42"
                 value={state.actualTO.time}
                 onChange={(e) =>
                   dispatch({
-                    type: "SET_TO_DRAFT",
+                    type: "SET_TO",
                     payload: { ...state.actualTO, time: e.target.value },
                   })
                 }
+                style={{
+                  padding: "8px",
+                  fontSize: "16px",
+                  width: "160px",
+                  ...mono,
+                }}
               />
             </div>
 
@@ -1526,20 +1350,28 @@ export default function NavlogTracker() {
                 Actual TO Fuel:
               </label>
               <input
+                type="text"
+                placeholder="152.0"
                 value={state.actualTO.fuel}
                 onChange={(e) =>
                   dispatch({
-                    type: "SET_TO_DRAFT",
+                    type: "SET_TO",
                     payload: { ...state.actualTO, fuel: e.target.value },
                   })
                 }
+                style={{
+                  padding: "8px",
+                  fontSize: "16px",
+                  width: "160px",
+                  ...mono,
+                }}
               />
             </div>
 
             {/* Estimated Landing Fuel */}
             <div>
               <label style={{ display: "block", marginBottom: "5px" }}>
-                Estimated FPL Landing Fuel:
+                Estimated Landing Fuel:
               </label>
 
               <div
@@ -1763,7 +1595,7 @@ export default function NavlogTracker() {
                       <td style={cellStyle}>{wp.FL || "-"}</td>
                       <td style={cellStyle}>{wp.WIND || "-"}</td>
                       <td style={cellStyle}>{wp.CMP || "-"}</td>
-                      <td style={cellStyle}>{wp.TAS_MAC || "-"}</td>
+                      <td style={cellStyle}>{displayTasMac(wp)}</td>
 
                       <td style={cellStyle}>{wp.TIME || "-"}</td>
 
@@ -1825,7 +1657,7 @@ export default function NavlogTracker() {
 
                       {/* ABO = actual burn from TO */}
                       <td style={cellStyle}>
-                        {wp._derived?.aboTenths != null
+                        {hasActionEntry && wp._derived?.aboTenths != null
                           ? tenthsToUi(wp._derived.aboTenths)
                           : "-"}
                       </td>
